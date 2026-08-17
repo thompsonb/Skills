@@ -38,6 +38,13 @@ from nemo_skills.utils import (
 
 LOG = logging.getLogger(get_logger_name(__file__))
 
+API_TOKEN_USAGE_FIELDS = (
+    "num_input_tokens",
+    "num_generated_tokens",
+    "num_reasoning_tokens",
+    "num_answer_tokens",
+)
+
 
 def sanitize_generation(generation: str) -> str:
     """Sanitize a string for OpenAI API compatibility by handling invalid surrogates and null chars."""
@@ -181,11 +188,22 @@ class ArenaJudgeTask(GenerationTask):
             super().process_single_datapoint(base_gen_data, all_data, prompt_format),
         )
 
-        return {
+        result = {
             f"{self.cfg.generation_key}-gen-base": llm_output_1["generation"],
             f"{self.cfg.generation_key}-base-gen": llm_output_2["generation"],
             "generation": "",  # dummy key since the downstream code expects it # TODO: fix this
         }
+        if self.cfg.add_generation_stats:
+            for field in API_TOKEN_USAGE_FIELDS:
+                values = []
+                for direction, output in (("gen-base", llm_output_1), ("base-gen", llm_output_2)):
+                    value = output.get(field)
+                    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                        result[f"{field}-{direction}"] = value
+                        values.append(value)
+                if values:
+                    result[field] = sum(values)
+        return result
 
 
 GENERATION_TASK_CLASS = ArenaJudgeTask
