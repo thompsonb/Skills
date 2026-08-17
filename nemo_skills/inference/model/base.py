@@ -28,7 +28,7 @@ import openai
 from nemo_skills.inference.patch_litellm_logging import patch_litellm_logging_worker
 from nemo_skills.utils import get_logger_name
 
-from .context_retry import ContextLimitRetryConfig, with_context_retry
+from .context_retry import ContextLimitRetryConfig, return_empty_generation_with_error, with_context_retry
 from .utils import ServerTokenizer, WrapperAutoTokenizer, trim_after_stop_phrases
 
 # litellm caches OpenAI/httpx clients with a 3600s (1hr) TTL. When the cached
@@ -44,10 +44,30 @@ litellm.llms.openai.common_utils._DEFAULT_TTL_FOR_HTTPX_CLIENTS = _EXTENDED_CLIE
 
 LOG = logging.getLogger(get_logger_name(__file__))
 
+_MODEL_OUTPUT_PARSE_ERROR_MARKERS = (
+    "openai_harmony.HarmonyError",
+    "unexpected tokens remaining in message header",
+    "output messages (reasoning and final)",
+)
+
 # The logging worker sometimes does not stop. We patch it to disable its functionality.
 # This issue is fixed in the latest litellm, keeping it here to avoid breaking previous containers
 # We can remove it once everyone is moved to the latest container
 patch_litellm_logging_worker()
+
+
+def _is_model_output_parse_error(error: Exception) -> bool:
+    """Return whether an API error was caused by parsing malformed model output."""
+    error_message = str(error).lower()
+    return any(marker.lower() in error_message for marker in _MODEL_OUTPUT_PARSE_ERROR_MARKERS)
+
+
+def _record_model_output_parse_error(error: Exception) -> dict:
+    """Represent a malformed model response as an auditable blank generation."""
+    return return_empty_generation_with_error(
+        detailed_error=str(error),
+        error_reason="model_output_parse_error",
+    )
 
 
 class EndpointType(str, Enum):
@@ -333,21 +353,21 @@ class BaseModel:
                     return result
 
                 except openai.BadRequestError as e:
-                    if "output messages (reasoning and final)" in str(e):
+                    if _is_model_output_parse_error(e):
                         if retry_count < max_retries:
                             retry_count += 1
                             LOG.warning(f"BadRequestError, retrying {retry_count}/{max_retries}: {e}")
                             continue
 
                         LOG.error(f"BadRequestError after {max_retries} retries, returning empty response: {e}")
-                        return {
-                            "generation": "",
-                            "reasoning_content": "",
-                            "num_generated_tokens": 0,
-                            "serialized_output": [],
-                        }
+                        return _record_model_output_parse_error(e)
                     else:
-                        raise e
+                        raise
+                except openai.InternalServerError as e:
+                    if _is_model_output_parse_error(e):
+                        LOG.error(f"Model output parsing failed, returning empty response: {e}")
+                        return _record_model_output_parse_error(e)
+                    raise
 
         return result
 

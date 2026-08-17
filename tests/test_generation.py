@@ -18,6 +18,9 @@ import json
 import subprocess
 from types import SimpleNamespace
 
+import httpx
+import litellm
+import openai
 import pytest
 
 from nemo_skills.evaluation.metrics import ComputeMetrics
@@ -230,6 +233,120 @@ class TokenizerProbeModel(BaseModel):
 
     def _build_completion_request_params(self, **kwargs):
         return {}
+
+
+def make_openai_error(error_type, message, status_code):
+    request = httpx.Request("POST", "http://localhost:5000/v1/chat/completions")
+    response = httpx.Response(status_code, request=request)
+    return error_type(message, response=response, body={"error": message})
+
+
+@pytest.mark.asyncio
+async def test_harmony_internal_server_error_returns_typed_blank_generation(monkeypatch):
+    error_message = "openai_harmony.HarmonyError: unexpected tokens remaining in message header"
+
+    async def raise_harmony_error(**kwargs):
+        raise make_openai_error(openai.InternalServerError, error_message, 500)
+
+    monkeypatch.setattr(litellm, "acompletion", raise_harmony_error)
+    model = TokenizerProbeModel()
+
+    result = await model.generate_async(
+        prompt=[{"role": "user", "content": "hello"}],
+        endpoint_type=EndpointType.chat,
+    )
+
+    assert result == {
+        "generation": "",
+        "num_generated_tokens": 0,
+        "error": "model_output_parse_error",
+        "detailed_error": error_message,
+        "finish_reason": "error",
+    }
+
+
+@pytest.mark.asyncio
+async def test_existing_gpt_oss_bad_request_uses_typed_blank_generation(monkeypatch):
+    error_message = "model must produce both output messages (reasoning and final)"
+    request_count = 0
+
+    async def raise_bad_request(**kwargs):
+        nonlocal request_count
+        request_count += 1
+        raise make_openai_error(openai.BadRequestError, error_message, 400)
+
+    monkeypatch.setattr(litellm, "acompletion", raise_bad_request)
+    model = TokenizerProbeModel()
+
+    result = await model.generate_async(
+        prompt=[{"role": "user", "content": "hello"}],
+        endpoint_type=EndpointType.chat,
+    )
+
+    assert request_count == 3
+    assert result["generation"] == ""
+    assert result["num_generated_tokens"] == 0
+    assert result["finish_reason"] == "error"
+    assert result["error"] == "model_output_parse_error"
+    assert result["detailed_error"] == error_message
+
+
+@pytest.mark.asyncio
+async def test_unrecognized_internal_server_error_still_raises(monkeypatch):
+    error_message = "CUDA out of memory"
+
+    async def raise_server_error(**kwargs):
+        raise make_openai_error(openai.InternalServerError, error_message, 500)
+
+    monkeypatch.setattr(litellm, "acompletion", raise_server_error)
+    model = TokenizerProbeModel()
+
+    with pytest.raises(openai.InternalServerError, match=error_message):
+        await model.generate_async(
+            prompt=[{"role": "user", "content": "hello"}],
+            endpoint_type=EndpointType.chat,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("add_generation_stats", [True, False])
+async def test_model_output_parse_error_survives_generation_postprocessing(monkeypatch, add_generation_stats):
+    monkeypatch.setattr(GenerationTask, "setup_litellm_cache", lambda self: None)
+    monkeypatch.setattr(GenerationTask, "setup_prompt", lambda self: None)
+    monkeypatch.setattr(GenerationTask, "setup_llm", lambda self: object())
+    task = GenerationTask(
+        GenerationTaskConfig(
+            input_file="input.jsonl",
+            output_file="output.jsonl",
+            prompt_format="openai",
+            server={"server_type": "openai", "model": "server-model"},
+            add_generation_stats=add_generation_stats,
+        )
+    )
+    output = {
+        "generation": "",
+        "num_generated_tokens": 0,
+        "num_input_tokens": 10,
+        "generation_start_time": 1.0,
+        "generation_end_time": 2.0,
+        "generation_time": 1.0,
+        "finish_reason": "error",
+        "error": "model_output_parse_error",
+        "detailed_error": "unexpected tokens remaining in message header",
+    }
+
+    await task.postprocess_single_output(
+        output,
+        {"question": "hello", "question_id": "q1", "language": "en"},
+    )
+
+    assert output["generation"] == ""
+    assert output["finish_reason"] == "error"
+    assert output["error"] == "model_output_parse_error"
+    assert output["detailed_error"] == "unexpected tokens remaining in message header"
+    assert output["question_id"] == "q1"
+    assert ("num_generated_tokens" in output) is add_generation_stats
+    assert ("generation_time" in output) is add_generation_stats
 
 
 @pytest.mark.parametrize(

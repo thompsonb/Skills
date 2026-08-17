@@ -351,12 +351,17 @@ To allow jobs to continue despite failures, enable soft failure mode with `++ser
 ```python
 {
     "generation": "",
+    "num_generated_tokens": 0,
+    "finish_reason": "error",
     "error": "context_window_exceeded",
     "detailed_error": "<full error message and traceback>"
 }
 ```
 
 Users can inspect the errors at the end of the job without blocking non-problematic instances.
+Known backend failures caused by malformed model output, such as GPT-OSS Harmony parsing errors, are recorded in
+the same format with `"error": "model_output_parse_error"`. Unrelated server and infrastructure failures remain
+fatal unless soft failure mode is explicitly enabled.
 
 #### Automatic Context-Limit Recovery
 
